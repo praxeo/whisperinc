@@ -394,6 +394,12 @@ namespace WhisperInk
         /// 2026-09-29. A newer one gets an A/B on the clips before it ships.</summary>
         public const string MistralModel = "voxtral-mini-2602";
 
+        /// <summary>Soniox's async model. stt-async-v5 shipped until 2026-12-06;
+        /// Soniox removes it on 2026-12-15 and routes its requests to v6
+        /// from then on, so a config still naming v5 is moved to v6 here
+        /// rather than left to change model silently on that date.</summary>
+        public const string SonioxModel = "stt-async-v6";
+
         /// <summary>Repairs a value this app once shipped in CreateDefaults that
         /// turned out to be wrong. Only an exact match on the old shipped value
         /// is rewritten, so anything the user set by hand is left alone. The
@@ -417,6 +423,11 @@ namespace WhisperInk
             {
                 p.TranscriptionModel = MistralModel;
                 return $"TranscriptionModel voxtral-mini-latest -> {MistralModel} (pinned, so a new model behind the alias can't change the text unmeasured)";
+            }
+            if (p.Id == "soniox" && p.TranscriptionModel == "stt-async-v5")
+            {
+                p.TranscriptionModel = SonioxModel;
+                return $"TranscriptionModel stt-async-v5 -> {SonioxModel} (Soniox removes v5 on 2026-12-15 and routes it to v6)";
             }
             return null;
         }
@@ -825,13 +836,13 @@ namespace WhisperInk
                 //
                 // ContextBiasMode stays "none" because biasing doesn't flow
                 // through the generic switch — SonioxTranscriber maps the global
-                // ContextBiasTerms into the v4 `context.terms` field directly
+                // ContextBiasTerms into the `context.terms` field directly
                 // (real vocabulary steering), same pattern as Google Chirp 3.
                 Id = "soniox",
                 BiasMechanism = "context_terms",
                 Name = "Soniox",
                 BaseUrl = "https://api.soniox.com",
-                TranscriptionModel = "stt-async-v5",
+                TranscriptionModel = SonioxModel,
                 SupportsTranscription = true,
                 TranscriptionTemperature = null,
                 ContextBiasMode = "none",

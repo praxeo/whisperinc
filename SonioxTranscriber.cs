@@ -8,7 +8,8 @@
 //
 //   1. POST /v1/files                      (multipart) → { "id": <file_id> }
 //   2. POST /v1/transcriptions             (JSON: model, file_id,
-//                                            language_hints, context.terms)
+//                                            language_hints(+_strict),
+//                                            context.general, context.terms)
 //                                          → { "id": <transcription_id>,
 //                                              "status": "pending" }
 //   3. GET  /v1/transcriptions/{id}        poll until status ==
@@ -24,6 +25,16 @@
 // `terms` array for real vocabulary steering. WhisperInk's global
 // ContextBiasTerms map straight onto context.terms here, so the provider's
 // BiasMechanism is informational only — same approach as GoogleChirp3Transcriber.
+//
+// Added 2026-12-06 for stt-async-v6, from Soniox's docs (docs.soniox.com
+// /stt/concepts/context and /language-restrictions):
+//   - context.general, two short facts saying what the audio is (DefaultGeneral).
+//     Soniox: a term list alone doesn't tell the model the setting; the domain does.
+//     Sent with every take, whether or not there are terms.
+//   - language_hints_strict=true when exactly one language is set: the hint
+//     alone only biases, and the model can still drift into another language on
+//     an odd-sounding word. Soniox recommends it for a known single language.
+// Both are init-only properties so the corpus runner can measure each alone.
 //
 // Soniox transcript tokens carry their own leading spacing, so concatenating
 // tokens[].text rebuilds the sentence without inserting our own separators.
@@ -43,7 +54,7 @@ namespace WhisperInk
     public sealed class SonioxTranscriber : ITranscriber
     {
         private const string DefaultBaseUrl = "https://api.soniox.com";
-        private const string DefaultModel = "stt-async-v5";
+        private const string DefaultModel = ApiProvider.SonioxModel;
 
         // Poll cadence + overall ceiling. Short dictation clips finish in a
         // couple of seconds. What ends a slow job is the caller's per-take
@@ -58,6 +69,21 @@ namespace WhisperInk
         // gets its own short budget rather than none (it used to wait on the
         // shared client's timeout, now a long backstop).
         private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(10);
+
+        /// <summary>What every take is: Soniox's context.general, 2 to 8 short
+        /// key-value pairs (their guidance). Kept to what is true of every
+        /// dictation, never anything about a patient.</summary>
+        public static readonly IReadOnlyList<(string Key, string Value)> DefaultGeneral = new[]
+        {
+            ("domain", "medicine"),
+            ("setting", "clinician dictating clinical notes"),
+        };
+
+        /// <summary>Send language_hints_strict with a single-language hint.</summary>
+        internal bool StrictLanguage { get; init; } = true;
+
+        /// <summary>The context.general pairs sent with every take; empty sends none.</summary>
+        internal IReadOnlyList<(string Key, string Value)> General { get; init; } = DefaultGeneral;
 
         private readonly ApiProvider _provider;
         private readonly HttpClient _http;
@@ -163,7 +189,8 @@ namespace WhisperInk
             return doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
         }
 
-        private async Task<string?> CreateTranscriptionAsync(string fileId, IReadOnlyList<string> biasTerms, CancellationToken ct)
+        /// <summary>The JSON body of POST /v1/transcriptions.</summary>
+        internal JsonObject BuildCreateBody(string fileId, IReadOnlyList<string>? biasTerms)
         {
             var bodyNode = new JsonObject
             {
@@ -172,10 +199,24 @@ namespace WhisperInk
             };
 
             // language_hints constrains detection; omit for "auto" so Soniox
-            // identifies the language itself.
-            string lang = _provider.Language ?? "en";
-            if (!string.IsNullOrWhiteSpace(lang) && !string.Equals(lang, "auto", StringComparison.OrdinalIgnoreCase))
+            // identifies the language itself. Strict only for one language:
+            // Soniox says restriction is most robust with a single one.
+            string lang = (_provider.Language ?? "en").Trim();
+            if (lang.Length > 0 && !string.Equals(lang, "auto", StringComparison.OrdinalIgnoreCase))
+            {
                 bodyNode["language_hints"] = new JsonArray(lang);
+                if (StrictLanguage && !lang.Contains(','))
+                    bodyNode["language_hints_strict"] = true;
+            }
+
+            var context = new JsonObject();
+            if (General.Count > 0)
+            {
+                var general = new JsonArray();
+                foreach (var (key, value) in General)
+                    general.Add(new JsonObject { ["key"] = key, ["value"] = value });
+                context["general"] = general;
+            }
 
             // Vocabulary steering via the context.terms array (StructuredContext).
             if (biasTerms is { Count: > 0 })
@@ -193,10 +234,17 @@ namespace WhisperInk
                 }
                 if (terms.Count > 0)
                 {
-                    bodyNode["context"] = new JsonObject { ["terms"] = terms };
+                    context["terms"] = terms;
                     _log($"[soniox] context.terms: {terms.Count} term(s)");
                 }
             }
+            if (context.Count > 0) bodyNode["context"] = context;
+            return bodyNode;
+        }
+
+        private async Task<string?> CreateTranscriptionAsync(string fileId, IReadOnlyList<string> biasTerms, CancellationToken ct)
+        {
+            var bodyNode = BuildCreateBody(fileId, biasTerms);
 
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/transcriptions");
             AddAuth(request);

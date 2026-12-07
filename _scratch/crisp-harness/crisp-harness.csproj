@@ -32,6 +32,7 @@
     <Compile Include="..\..\Reson8Transcriber.cs" />
     <Compile Include="..\..\OmiTranscriber.cs" />
     <Compile Include="..\..\ZoomScribeTranscriber.cs" />
+    <Compile Include="..\..\SonioxTranscriber.cs" />
     <Compile Include="..\..\LocalModelDiscovery.cs" />
     <Compile Include="..\..\LocalTakeSplitter.cs" />
     <Compile Include="..\..\TranscriptGuard.cs" />

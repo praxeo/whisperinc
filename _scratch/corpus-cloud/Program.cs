@@ -43,27 +43,41 @@ var only = args.Where((a, i) => !a.StartsWith("--") && !(i > 0 && flagsWithValue
 // general model (Medical is strictly better), Reson8 (its list hurts), and the providers with no key.
 // Reps: one upload per condition is enough for a hosted model; the two ElevenLabs runs send two, because the
 // reference IS Scribe Medical's text, so a rerun says how far it reproduces (the metric's noise floor).
-var roster = new (string Id, string Run, string[] Conditions, int Reps)[]
+// Key: what a bare argument selects (unique). Id: the config.json entry that supplies the key and settings.
+// Model: pinned here when set, so a run's label stays true whatever model the owner has since put in config.json
+// (on 2026-12-06 the "elevenlabs" entry became scribe_v3, "soniox" stt-async-v6 and "mistral" Voxtral Small 3).
+var roster = new (string Key, string Id, string Run, string[] Conditions, int Reps, string? Model)[]
 {
-    ("omi-medical",        "omi flagship",                 new[] { "none", "BIAS" }, 1),
-    ("omi-medical-edge",   "omi edge",                     new[] { "none" },         1),
-    ("deepgram-medical",   "deepgram nova-3 medical",      new[] { "none", "BIAS" }, 1),
-    ("soniox",             "soniox async v5",              new[] { "none", "BIAS" }, 1),
-    ("google-chirp3",      "google chirp 3",               new[] { "none", "BIAS" }, 1),
-    ("elevenlabs",         "elevenlabs scribe v2",         new[] { "none", "BIAS" }, 2),
-    ("elevenlabs-medical", "elevenlabs scribe v2 medical", new[] { "none", "BIAS" }, 2),
+    ("omi-medical",        "omi-medical",        "omi flagship",                 new[] { "none", "BIAS" }, 1, null),
+    ("omi-medical-edge",   "omi-medical-edge",   "omi edge",                     new[] { "none" },         1, null),
+    ("deepgram-medical",   "deepgram-medical",   "deepgram nova-3 medical",      new[] { "none", "BIAS" }, 1, null),
+    ("soniox",             "soniox",             "soniox async v5",              new[] { "none", "BIAS" }, 1, "stt-async-v5"),
+    ("google-chirp3",      "google-chirp3",      "google chirp 3",               new[] { "none", "BIAS" }, 1, null),
+    ("elevenlabs",         "elevenlabs",         "elevenlabs scribe v2",         new[] { "none", "BIAS" }, 2, "scribe_v2"),
+    ("elevenlabs-medical", "elevenlabs-medical", "elevenlabs scribe v2 medical", new[] { "none", "BIAS" }, 2, "scribe_v2_medical"),
     // Added 2026-09-29. Mistral keeps API inputs 30 days. The owner has a BAA with every provider here (2026-10-30).
-    ("mistral",            "mistral voxtral mini transcribe 2", new[] { "none", "BIAS" }, 1),
+    ("mistral",            "mistral",            "mistral voxtral mini transcribe 2", new[] { "none", "BIAS" }, 1, ApiProvider.MistralModel),
     // Added 2026-10-30, the Pro model the preset ships.
-    ("zoom-scribe",        "zoom scribe pro",              new[] { "none", "BIAS" }, 1),
+    ("zoom-scribe",        "zoom-scribe",        "zoom scribe pro",              new[] { "none", "BIAS" }, 1, "zoom-scribe-en-pro"),
+    // Added 2026-12-06: the models released since. Zoom's Pro id is unchanged; it is rerun under the "zoom-scribe" key
+    // with a dated --out, since it is deterministic: identical text to 2026-10-30 means the model behind it didn't change.
+    ("elevenlabs-v3",      "elevenlabs",         "elevenlabs scribe v3",         new[] { "none", "BIAS" }, 1, "scribe_v3"),
+    ("soniox-v6",          "soniox",             "soniox async v6",              new[] { "none", "BIAS" }, 1, "stt-async-v6"),
+    ("mistral-small-3",    "mistral",            "mistral voxtral small transcribe 3", new[] { "none", "BIAS" }, 1, "voxtral-small-transcribe-3-0"),
+    ("mistral-mini-3",     "mistral",            "mistral voxtral mini transcribe 3",  new[] { "none", "BIAS" }, 1, "voxtral-mini-transcribe-3-0"),
+    // Added 2026-12-06: what SonioxTranscriber sends since that day (language_hints_strict, context.general), each alone
+    // and together. The "soniox" and "soniox-v6" keys above send neither, the request as it was before (see Make).
+    ("soniox-v6-strict",   "soniox",             "soniox async v6 strict",       new[] { "none", "BIAS" }, 1, "stt-async-v6"),
+    ("soniox-v6-general",  "soniox",             "soniox async v6 general",      new[] { "none", "BIAS" }, 1, "stt-async-v6"),
+    ("soniox-v6-both",     "soniox",             "soniox async v6 strict+general", new[] { "none", "BIAS" }, 1, "stt-async-v6"),
 };
-if (ArgInt("--reps", 0) > 0) roster = roster.Select(r => (r.Id, r.Run, r.Conditions, ArgInt("--reps", 1))).ToArray();
-if (only.Count > 0) roster = roster.Where(r => only.Contains(r.Id)).ToArray();
+if (ArgInt("--reps", 0) > 0) roster = roster.Select(r => (r.Key, r.Id, r.Run, r.Conditions, ArgInt("--reps", 1), r.Model)).ToArray();
+if (only.Count > 0) roster = roster.Where(r => only.Contains(r.Key)).ToArray();
 // --eleven-conds none,shared,BIAS: the conditions for the two ElevenLabs runs. "shared" sends only the shared list,
 // without the provider's own keyterms, so "none", "shared" and "BIAS" show what each list adds.
 string? elevenConds = ArgStr("--eleven-conds");
 if (elevenConds != null)
-    roster = roster.Select(r => r.Id.StartsWith("elevenlabs") ? (r.Id, r.Run, elevenConds.Split(','), r.Reps) : r).ToArray();
+    roster = roster.Select(r => r.Id.StartsWith("elevenlabs") ? (r.Key, r.Id, r.Run, elevenConds.Split(','), r.Reps, r.Model) : r).ToArray();
 // --terms <file> [--terms-name x]: a keyterm list to try on the ElevenLabs and Mistral runs, one term per line, sent INSTEAD of both the
 // shared list and the provider's own keyterms. Only those runs are made, as condition "custom", written to the CSV as custom-<name>.
 string? termsFile = ArgStr("--terms");
@@ -71,7 +85,7 @@ string termsName = ArgStr("--terms-name") ?? "custom";
 var customTerms = termsFile == null ? new List<string>()
     : File.ReadAllLines(termsFile).Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
 if (termsFile != null)
-    roster = roster.Where(r => r.Id.StartsWith("elevenlabs") || r.Id == "mistral").Select(r => (r.Id, r.Run, new[] { "custom" }, r.Reps)).ToArray();
+    roster = roster.Where(r => r.Id.StartsWith("elevenlabs") || r.Id == "mistral").Select(r => (r.Key, r.Id, r.Run, new[] { "custom" }, r.Reps, r.Model)).ToArray();
 
 using var cfg = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "config.json")));
 var shared = cfg.RootElement.GetProperty("ContextBiasTerms").EnumerateArray()
@@ -94,7 +108,13 @@ var clips = wavs.Select(f => (Name: Path.GetFileNameWithoutExtension(f), Bytes: 
 double corpusSeconds = clips.Sum(c => WavSeconds(c.Bytes));
 
 // A shipped preset, with what the machine's config.json changes about it (the key, the Scribe list, ...).
-ApiProvider Build(string id, bool keytermsOn)
+ApiProvider Build(string id, bool keytermsOn, string? model)
+{
+    var built = BuildFromConfig(id, keytermsOn);
+    if (model != null) built.TranscriptionModel = model;
+    return built;
+}
+ApiProvider BuildFromConfig(string id, bool keytermsOn)
 {
     var p = ApiProvider.CreateDefaults().Single(x => x.Id == id);
     // A key not yet in config.json can wait in <root>\zoom-api-key.txt (the first word of the id); config.json wins.
@@ -130,15 +150,15 @@ string Host(ApiProvider p)
 // ── What would be sent ──────────────────────────────────────────────────
 Console.WriteLine($"corpus: {clips.Count} clips, {corpusSeconds:F0} s of real clinical dictation; shared list {shared.Count} terms");
 Console.WriteLine($"{"run",-30} {"host",-28} {"model",-22} {"key",-4} {"terms sent",-11} {"conditions",-11} {"reps",-5} {"audio sent"}");
-foreach (var (id, run, conds, nReps) in roster)
+foreach (var (_, id, run, conds, nReps, model) in roster)
 {
-    var p = Build(id, true);
+    var p = Build(id, true, model);
     int scribe = p.ScribeKeytermsRaw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length;
     string terms = p.IsElevenLabs ? string.Join("/", conds.Select(c => c == "BIAS" ? $"{shared.Count}+{scribe}" : c == "shared" ? $"{shared.Count}" : c == "custom" ? $"{customTerms.Count} (custom)" : "0"))
                                   : (conds.Contains("BIAS") ? $"{shared.Count}" : "0");
     Console.WriteLine($"{run,-30} {Host(p),-28} {p.TranscriptionModel,-22} {(p.ApiKey.Length > 0 ? "yes" : "NO"),-4} {terms,-11} {string.Join("+", conds),-11} {nReps,-5} {corpusSeconds * conds.Length * nReps:F0} s");
 }
-Console.WriteLine($"total audio: {roster.Sum(r => corpusSeconds * r.Conditions.Length * r.Reps):F0} s to {roster.Select(r => Host(Build(r.Id, true))).Distinct().Count()} hosts");
+Console.WriteLine($"total audio: {roster.Sum(r => corpusSeconds * r.Conditions.Length * r.Reps):F0} s to {roster.Select(r => Host(Build(r.Id, true, r.Model))).Distinct().Count()} hosts");
 if (dry) { Console.WriteLine("--dry: nothing sent."); return 0; }
 
 // ── Run ─────────────────────────────────────────────────────────────────
@@ -147,11 +167,16 @@ var logLock = new object();
 void Log(string s) { lock (logLock) File.AppendAllText(logPath, $"[{DateTime.Now:HH:mm:ss.fff}] {s}\n"); }
 var http = new HttpClient { Timeout = TranscriptionDeadline.HttpBackstop };
 
-ITranscriber Make(ApiProvider p) => p.TranscriberKind switch
+ITranscriber Make(ApiProvider p, string key) => p.TranscriberKind switch
 {
     TranscriberKind.Omi => new OmiTranscriber(p, http, Log),
     TranscriberKind.Deepgram => new DeepgramTranscriber(p, http, Log),
-    TranscriberKind.Soniox => new SonioxTranscriber(p, http, Log),
+    // Soniox's 2026-12-06 additions only where the key asks for them, so the older keys keep measuring the older request.
+    TranscriberKind.Soniox => new SonioxTranscriber(p, http, Log)
+    {
+        StrictLanguage = key is "soniox-v6-strict" or "soniox-v6-both",
+        General = key is "soniox-v6-general" or "soniox-v6-both" ? SonioxTranscriber.DefaultGeneral : Array.Empty<(string, string)>(),
+    },
     TranscriberKind.GoogleChirp3 => new GoogleChirp3Transcriber(p, Log),
     TranscriberKind.ZoomScribe => new ZoomScribeTranscriber(p, http, Log),
     _ => new HttpTranscriber(p, http, Log),
@@ -162,14 +187,14 @@ using var w = new StreamWriter(outCsv, append: false, new UTF8Encoding(false)) {
 w.WriteLine("Run,Model,Backend,Clip,Bias,Rep,Ms,Recited,Text,Warning");
 var summary = new List<string>();
 
-foreach (var (id, run, conds, reps) in roster)
+foreach (var (key, id, run, conds, reps, model) in roster)
 {
     foreach (string cond in conds)
     {
-        var prov = Build(id, cond == "BIAS");
+        var prov = Build(id, cond == "BIAS", model);
         if (prov.ApiKey.Length == 0) { Console.WriteLine($"\n== {run} [{cond}]: no key in config.json, skipped"); continue; }
         ITranscriber t;
-        try { t = Make(prov); }
+        try { t = Make(prov, key); }
         catch (Exception ex) { Console.WriteLine($"\n== {run} [{cond}]: could not start ({ex.GetType().Name}: {ex.Message}), skipped"); continue; }
         using (t)
         {
