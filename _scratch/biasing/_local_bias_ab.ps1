@@ -47,10 +47,16 @@
   A run may also set Conds (which conditions to send: $false = no list,
   $true = the list) and PromptHasList (the list is already in its server
   prompt, as Granite's --ask runs below, so no hotwords field is sent).
+  On the desktop's two GPUs the old and new binaries can run side by side:
+           pwsh .\_local_bias_ab.ps1 -Device 0 ...                       # the deployed exe on GPU 0
+           pwsh .\_local_bias_ab.ps1 -Device 1 -PortOffset 100 -Exe ...  # the release on GPU 1, ports 18307+
+  -Device passes --device N to every server; -PortOffset moves every run's
+  port, so two copies of this script never ask for the same one.
   NEEDS    the user's own recordings in .\clips\ (see RECORD_THESE.md), and
            the listed GGUFs in %APPDATA%\.WhisperInk\cohere-gguf\
 #>
-param([string[]]$Only, [string[]]$Extra, [string[]]$Drop, [string]$Fields, [string]$Exe, [string]$Csv, [string]$Label, [string]$OutDir, [string]$ModelDir, [int]$Reps = 2)
+param([string[]]$Only, [string[]]$Extra, [string[]]$Drop, [string]$Fields, [string]$Exe, [string]$Csv, [string]$Label, [string]$OutDir, [string]$ModelDir, [int]$Reps = 2,
+      [int]$Device = -1, [int]$PortOffset = 0)
 $ErrorActionPreference = 'Stop'
 $dir   = Join-Path $env:APPDATA '.WhisperInk\cohere-gguf'
 $exe   = if ($Exe) { (Resolve-Path $Exe).Path } else { Join-Path $dir 'crispasr.exe' }
@@ -106,7 +112,17 @@ $runs = @(
      Args = @('--ask', ('"transcribe the speech with proper punctuation and capitalization. Keywords: ' + ($terms -join ', ') + '"')) },
   # With the list Granite 5 writes no capitals or punctuation, so: the keyword prompt plus Parakeet RNNT's punctuation model.
   @{ Name = 'granite 5.0 2b card-kwb+fullstop'; Model = 'granite-speech-5.0-2b-f16.gguf'; Backend = ''; Port = 18222; Conds = @($true); PromptHasList = $true
-     Args = @('--ask', ('"transcribe the speech to text. Keywords: ' + ($terms -join ', ') + '"'), '--punc-model', 'fullstop') }
+     Args = @('--ask', ('"transcribe the speech to text. Keywords: ' + ($terms -join ', ') + '"'), '--punc-model', 'fullstop') },
+  # Cohere Transcribe 2 (2.15B, CrispASR v0.8.57+, backend cohere_v2), Q8_0 as its card recommends. Keep it out of
+  # cohere-gguf (-ModelDir): cohere-gguf-server's glob cohere-transcribe-*.gguf would take it. The first run is what a
+  # provider added with + would send: no --backend, verbatim (the default), the list with each request. Read in
+  # v0.8.59's source, the adapter applies hotwords only at server start, so the per-request list may do nothing.
+  # Clean mode drops fillers, false starts and repetitions (like Scribe's no_verbatim); a server-start setting.
+  @{ Name = 'cohere transcribe 2';            Model = 'cohere-transcribe-2-q8_0.gguf'; Backend = ''; Port = 18228 },
+  @{ Name = 'cohere transcribe 2 clean';      Model = 'cohere-transcribe-2-q8_0.gguf'; Backend = ''; Port = 18229
+     Args = @('--transcript-mode', 'clean') },
+  @{ Name = 'cohere transcribe 2 clean+list'; Model = 'cohere-transcribe-2-q8_0.gguf'; Backend = ''; Port = 18230; Conds = @($true); PromptHasList = $true
+     Args = @('--transcript-mode', 'clean', '--hotwords', ('"' + ($terms -join ',') + '"')) }
 )
 # `pwsh -File` hands "orukeet,tdt" over as one string, so split it here.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -118,7 +134,9 @@ foreach ($run in $runs) {
   $model = Join-Path $dir $run.Model
   if (-not (Test-Path $model) -and $ModelDir) { $model = Join-Path $ModelDir $run.Model }
   if (-not (Test-Path $model)) { "`n=== $($run.Name): $($run.Model) not on disk, skipped"; continue }
-  $argList = @('--server','--host','127.0.0.1','--port',"$($run.Port)",'-m',$model,'-t','8','-np','--gpu-backend','cuda')
+  $port = $run.Port + $PortOffset
+  $argList = @('--server','--host','127.0.0.1','--port',"$port",'-m',$model,'-t','8','-np','--gpu-backend','cuda')
+  if ($Device -ge 0) { $argList += @('--device', "$Device") }
   if ($run.Backend) { $argList += @('--backend', $run.Backend) }
   if ($run.Args) { $argList += $run.Args }
   $tag = $Label + ($run.Model -replace '\.gguf$','')
@@ -130,7 +148,7 @@ foreach ($run in $runs) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt 180) {
       if ($p.HasExited) { throw "server exited early ($($p.ExitCode)) - see results\$tag.err.txt" }
-      try { Invoke-RestMethod "http://127.0.0.1:$($run.Port)/health" -TimeoutSec 2 | Out-Null; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 }
+      try { Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 2 | Out-Null; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 }
     }
     if (-not $ok) { throw "no /health within 180 s" }
     $backend = (Select-String -Path (Join-Path $out "$tag.err.txt"), (Join-Path $out "$tag.out.txt") -Pattern "backend '([^']+)' loaded" |
@@ -150,7 +168,7 @@ foreach ($run in $runs) {
           $mode = if ($bias) { 'BIAS' } else { 'none' }
           $t = [Diagnostics.Stopwatch]::StartNew()
           try {
-            $r = Invoke-RestMethod "http://127.0.0.1:$($run.Port)/v1/audio/transcriptions" -Method Post -Form $form -TimeoutSec 300
+            $r = Invoke-RestMethod "http://127.0.0.1:$port/v1/audio/transcriptions" -Method Post -Form $form -TimeoutSec 300
             $text = "$($r.text)".Trim()
           } catch { $text = "<error: $($_.Exception.Message)>" }
           $recited = @($terms | Where-Object { $text -match ('(?i)(?<!\w)' + [regex]::Escape($_) + '(?!\w)') }).Count -ge 4
